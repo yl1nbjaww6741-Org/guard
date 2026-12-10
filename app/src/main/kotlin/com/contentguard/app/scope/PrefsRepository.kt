@@ -19,6 +19,23 @@ class PrefsRepository(context: Context) {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    init {
+        // One-time forgotten-password reset, explicitly requested by the
+        // owner (2026-12-10). The first time this build runs it removes the
+        // stored password hash (plus any queued "password change" pending
+        // unlock), then records that it has done so - so it fires exactly
+        // once per device, not on every launch, and later builds don't
+        // reopen the hole. Setting a new password afterwards is the free
+        // bootstrap path in SecurityTab. Every other setting is untouched.
+        if (!prefs.getBoolean(KEY_PASSWORD_RESET_2026_12_DONE, false)) {
+            prefs.edit()
+                .remove(KEY_PASSWORD_HASH)
+                .putBoolean(KEY_PASSWORD_RESET_2026_12_DONE, true)
+                .apply()
+            clearPendingWeakenAction(PendingWeakenAction.SetPasswordHash(""))
+        }
+    }
+
     var mode: ScopeMode
         get() {
             val raw = prefs.getString(KEY_MODE, null) ?: return ScopeMode.MONITOR_ALL_EXCEPT_WHITELIST
@@ -992,6 +1009,7 @@ class PrefsRepository(context: Context) {
         private const val KEY_STRIKES_PREFIX = "strike_times_"
         private const val KEY_LOCKOUT_PREFIX = "lockout_until_"
         private const val KEY_PASSWORD_HASH = "password_hash"
+        private const val KEY_PASSWORD_RESET_2026_12_DONE = "password_reset_2026_12_done"
         private const val KEY_CAPTURE_THROTTLE_MS = "capture_throttle_ms"
         private const val KEY_TEXT_SCAN_INTERVAL_MS = "text_scan_interval_ms"
         private const val KEY_VERBOSE_LOGGING = "verbose_logging"
