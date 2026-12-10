@@ -34,6 +34,17 @@ class PrefsRepository(context: Context) {
                 .apply()
             clearPendingWeakenAction(PendingWeakenAction.SetPasswordHash(""))
         }
+        // Same request, separate flag (so it still runs on a device that
+        // already installed the password-only reset build): turn
+        // delay-before-unlock off once, so the owner can allow their banking
+        // app (blocked by gate 5b's hidden-screen check) straight away after
+        // setting the new password. Re-enabling it is free (tightening).
+        if (!prefs.getBoolean(KEY_DELAY_RESET_2026_12_DONE, false)) {
+            prefs.edit()
+                .putBoolean(KEY_DELAY_BEFORE_UNLOCK_ENABLED, false)
+                .putBoolean(KEY_DELAY_RESET_2026_12_DONE, true)
+                .apply()
+        }
     }
 
     var mode: ScopeMode
@@ -1010,6 +1021,7 @@ class PrefsRepository(context: Context) {
         private const val KEY_LOCKOUT_PREFIX = "lockout_until_"
         private const val KEY_PASSWORD_HASH = "password_hash"
         private const val KEY_PASSWORD_RESET_2026_12_DONE = "password_reset_2026_12_done"
+        private const val KEY_DELAY_RESET_2026_12_DONE = "delay_reset_2026_12_done"
         private const val KEY_CAPTURE_THROTTLE_MS = "capture_throttle_ms"
         private const val KEY_TEXT_SCAN_INTERVAL_MS = "text_scan_interval_ms"
         private const val KEY_VERBOSE_LOGGING = "verbose_logging"
