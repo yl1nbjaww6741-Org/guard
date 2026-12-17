@@ -101,6 +101,16 @@ class ContentGuardService : AccessibilityService() {
     // events until it either matches or the user leaves.
     private var storageTitledScreen = false
 
+    // GATE_APP_GUARD state (see PrefsRepository.getPasswordGuardedApps).
+    // passwordGuardTarget is which guard the password overlay is currently
+    // up for: null = the Settings guard, a package name = that guarded app,
+    // so onUnlocked/onCancelCooldown act on the right cooldown.
+    // appGuardUnlockedPackage is the one guarded app reachable this visit;
+    // cleared on any real switch to a different app, same as
+    // settingsGuardUnlocked.
+    @Volatile private var passwordGuardTarget: String? = null
+    @Volatile private var appGuardUnlockedPackage: String? = null
+
     // Only touched from the single consumeFrames coroutine, so no
     // synchronization needed - see processFrame's pre-scan gate.
     private var lastTextScanAt = 0L
@@ -260,9 +270,15 @@ class ContentGuardService : AccessibilityService() {
             // page needs the same anti-impulse cooldown as everything else
             // delay-before-unlock covers, and why it can't be modeled as a
             // deferred PendingWeakenAction the way in-app settings are.
-            onUnlocked = {
+            onUnlocked = onUnlocked@{
+                val appTarget = passwordGuardTarget
+                if (appTarget != null) {
+                    onAppGuardPasswordAccepted(appTarget)
+                    return@onUnlocked
+                }
                 if (!prefs.delayBeforeUnlockEnabled) {
                     settingsGuardUnlocked = true
+                    passwordGuardOverlay.hide()
                 } else {
                     val now = System.currentTimeMillis()
                     var eligibleAt = prefs.settingsGuardCooldownEligibleAtMillis
@@ -276,6 +292,7 @@ class ContentGuardService : AccessibilityService() {
                     if (now >= eligibleAt) {
                         prefs.clearSettingsGuardCooldown()
                         settingsGuardUnlocked = true
+                        passwordGuardOverlay.hide()
                     } else {
                         passwordGuardOverlay.showCooldown(formatCooldownRemaining(eligibleAt - now))
                     }
@@ -288,8 +305,9 @@ class ContentGuardService : AccessibilityService() {
             // every other Cancel in this app, giving up on a change is
             // always the safe direction.
             onCancelCooldown = {
-                prefs.clearSettingsGuardCooldown()
-                val line = "SETTINGS_GUARD_COOLDOWN_CANCELLED"
+                val appTarget = passwordGuardTarget
+                if (appTarget != null) prefs.clearAppGuardCooldown(appTarget) else prefs.clearSettingsGuardCooldown()
+                val line = if (appTarget != null) "APP_GUARD_COOLDOWN_CANCELLED pkg=$appTarget" else "SETTINGS_GUARD_COOLDOWN_CANCELLED"
                 Log.i(TAG, line)
                 DebugLogBuffer.add(TAG, line)
                 performGlobalAction(GLOBAL_ACTION_HOME)
@@ -561,6 +579,80 @@ class ContentGuardService : AccessibilityService() {
             STORAGE_PAGE_BUTTON_MARKERS.any { text.contains(it) }
     }
 
+    /**
+     * Correct password entered on a guarded app's overlay. Same rules as
+     * the Settings guard: with delay-before-unlock off it opens at once;
+     * with it on, the first correct password starts that app's own
+     * cooldown and the app stays covered until it elapses.
+     */
+    private fun onAppGuardPasswordAccepted(pkg: String) {
+        if (!prefs.delayBeforeUnlockEnabled) {
+            grantAppGuard(pkg)
+            return
+        }
+        val now = System.currentTimeMillis()
+        var eligibleAt = prefs.getAppGuardCooldownEligibleAtMillis(pkg)
+        if (eligibleAt == 0L) {
+            eligibleAt = now + prefs.delayBeforeUnlockMinutes * 60_000L
+            prefs.setAppGuardCooldownEligibleAtMillis(pkg, eligibleAt)
+            val line = "APP_GUARD_COOLDOWN_STARTED pkg=$pkg eligibleAt=$eligibleAt"
+            Log.i(TAG, line)
+            DebugLogBuffer.add(TAG, line)
+        }
+        if (now >= eligibleAt) {
+            prefs.clearAppGuardCooldown(pkg)
+            grantAppGuard(pkg)
+        } else {
+            passwordGuardOverlay.showCooldown(formatCooldownRemaining(eligibleAt - now))
+        }
+    }
+
+    private fun grantAppGuard(pkg: String) {
+        appGuardUnlockedPackage = pkg
+        passwordGuardTarget = null
+        passwordGuardOverlay.hide()
+    }
+
+    /** [settingsGuardEffectivelyUnlocked]'s counterpart for a guarded app, including auto-consuming an elapsed cooldown. */
+    private fun appGuardEffectivelyUnlocked(pkg: String): Boolean {
+        if (appGuardUnlockedPackage == pkg) return true
+        if (!prefs.delayBeforeUnlockEnabled) return false
+        val eligibleAt = prefs.getAppGuardCooldownEligibleAtMillis(pkg)
+        if (eligibleAt != 0L && System.currentTimeMillis() >= eligibleAt) {
+            prefs.clearAppGuardCooldown(pkg)
+            appGuardUnlockedPackage = pkg
+            val line = "APP_GUARD_COOLDOWN_ELAPSED pkg=$pkg - app unlocked"
+            Log.i(TAG, line)
+            DebugLogBuffer.add(TAG, line)
+            return true
+        }
+        return false
+    }
+
+    private fun appGuardCooldownMessageIfPending(pkg: String): String? {
+        if (!prefs.delayBeforeUnlockEnabled) return null
+        val eligibleAt = prefs.getAppGuardCooldownEligibleAtMillis(pkg)
+        if (eligibleAt == 0L) return null
+        val remaining = eligibleAt - System.currentTimeMillis()
+        return if (remaining > 0) formatCooldownRemaining(remaining) else null
+    }
+
+    /**
+     * Lowercased display labels of the password-protected apps, so their
+     * own App info page (force stop / disable / uninstall) and ColorOS
+     * battery page are guarded like ContentGuard's - otherwise the app
+     * could just be force-stopped or uninstalled from Settings instead of
+     * opened. Labels under 3 chars are skipped: too likely to match some
+     * unrelated Settings title.
+     */
+    private fun guardedAppLabels(): List<String> {
+        val pm = packageManager
+        return prefs.getPasswordGuardedApps().mapNotNull { pkg ->
+            runCatching { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString().lowercase() }
+                .getOrNull()?.takeIf { it.length >= 3 }
+        }
+    }
+
     private fun formatCooldownRemaining(ms: Long): String {
         val totalSeconds = ms / 1000
         val hours = totalSeconds / 3600
@@ -602,6 +694,16 @@ class ContentGuardService : AccessibilityService() {
                 onGuardedStorageScreen = false
                 storageTitledScreen = false
             }
+            if (packageName != appGuardUnlockedPackage) appGuardUnlockedPackage = null
+            // Left the guarded app (or Settings) while its password overlay
+            // was up: take the overlay down so it doesn't sit over the next
+            // app. Re-entering re-shows it via the gates below.
+            if (passwordGuardOverlay.isVisible() && packageName != SETTINGS_PACKAGE &&
+                packageName != OPLUS_BATTERY_PACKAGE && packageName != passwordGuardTarget
+            ) {
+                passwordGuardTarget = null
+                serviceScope.launch(Dispatchers.Main) { passwordGuardOverlay.hide() }
+            }
             if (overlay.isVisible() && !prefs.isLockedOut(packageName)) {
                 serviceScope.launch(Dispatchers.Main) { overlay.hide() }
             }
@@ -614,7 +716,8 @@ class ContentGuardService : AccessibilityService() {
         // screen, which isn't the real screen at all.
         if (packageName == SETTINGS_PACKAGE && event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val screenTitle = event.text.joinToString(" ").lowercase()
-            onGuardedSettingsScreen = GUARDED_SETTINGS_TITLE_MARKERS.any { screenTitle.contains(it) }
+            onGuardedSettingsScreen = GUARDED_SETTINGS_TITLE_MARKERS.any { screenTitle.contains(it) } ||
+                guardedAppLabels().any { screenTitle.contains(it) }
             // Storage usage page (Settings > Apps > ContentGuard > Storage).
             // Its title is generic ("Storage usage" / "Storage & cache"),
             // shared by every app's page, so like the ColorOS battery page
@@ -655,13 +758,35 @@ class ContentGuardService : AccessibilityService() {
             val screenText = NodeInspector.scan(root).visibleText.lowercase()
             @Suppress("DEPRECATION")
             root?.recycle()
-            onGuardedSettingsScreen = screenText.contains("contentguard")
+            onGuardedSettingsScreen = screenText.contains("contentguard") ||
+                guardedAppLabels().any { screenText.contains(it) }
+        }
+
+        // GATE_APP_GUARD: a whole app the user put on the password-protected
+        // list (Security tab). Only on a window change or while it's
+        // already the foreground app - a background event from it (a
+        // notification update) mustn't throw the overlay over whatever
+        // else is on screen.
+        if (packageName in prefs.getPasswordGuardedApps() && prefs.hasPassword() &&
+            (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || packageName == lastForegroundPackage) &&
+            !appGuardEffectivelyUnlocked(packageName)
+        ) {
+            if (!passwordGuardOverlay.isVisible() || passwordGuardTarget != packageName) {
+                val line = "[$packageName] exit@GATE_APP_GUARD"
+                Log.i(TAG, line)
+                DebugLogBuffer.add(TAG, line)
+                passwordGuardTarget = packageName
+                val cooldownMessage = appGuardCooldownMessageIfPending(packageName)
+                serviceScope.launch(Dispatchers.Main) { passwordGuardOverlay.show(cooldownMessage) }
+            }
+            return
         }
 
         if ((packageName == SETTINGS_PACKAGE || packageName == OPLUS_BATTERY_PACKAGE) &&
             onGuardedSettingsScreen && prefs.hasPassword() && !settingsGuardEffectivelyUnlocked()
         ) {
-            if (!passwordGuardOverlay.isVisible()) {
+            if (!passwordGuardOverlay.isVisible() || passwordGuardTarget != null) {
+                passwordGuardTarget = null
                 val line = "[$packageName] exit@GATE_SETTINGS_GUARD"
                 Log.i(TAG, line)
                 DebugLogBuffer.add(TAG, line)
