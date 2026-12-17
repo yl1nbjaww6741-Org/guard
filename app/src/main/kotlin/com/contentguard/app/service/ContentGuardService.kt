@@ -111,6 +111,14 @@ class ContentGuardService : AccessibilityService() {
     @Volatile private var passwordGuardTarget: String? = null
     @Volatile private var appGuardUnlockedPackage: String? = null
 
+    // GATE_NETWORK_GUARD state: a Wi-Fi proxy editor (Manual / Auto-config)
+    // or an APN screen is on screen. Shares the Settings guard's password,
+    // unlock and cooldown - it is just more Settings screens that loosen
+    // protection. Sticky until a state change or leaving Settings, since
+    // the proxy fields appear on a content change, not a window change.
+    private var onGuardedNetworkScreen = false
+    private var lastNetworkScanAt = 0L
+
     // Only touched from the single consumeFrames coroutine, so no
     // synchronization needed - see processFrame's pre-scan gate.
     private var lastTextScanAt = 0L
@@ -653,6 +661,24 @@ class ContentGuardService : AccessibilityService() {
         }
     }
 
+    private fun isNetworkGuardedTitle(title: String): Boolean =
+        NETWORK_GUARDED_TITLE_MARKERS.any { title.contains(it) } || APN_WORD.containsMatchIn(title)
+
+    /**
+     * Proxy fields only exist once Manual or Proxy Auto-Config is chosen
+     * (or a proxy is already set), so viewing a Wi-Fi network with no proxy
+     * stays free; opening the proxy drop-down (which lists "Proxy
+     * Auto-Config") is caught too. APN editor fields cover APN screens whose
+     * title didn't match.
+     */
+    private fun isNetworkGuardedContent(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val text = NodeInspector.scan(root).visibleText.lowercase()
+        @Suppress("DEPRECATION")
+        root.recycle()
+        return NETWORK_GUARDED_CONTENT_MARKERS.any { text.contains(it) }
+    }
+
     private fun formatCooldownRemaining(ms: Long): String {
         val totalSeconds = ms / 1000
         val hours = totalSeconds / 3600
@@ -687,9 +713,10 @@ class ContentGuardService : AccessibilityService() {
 
         if (isRealAppSwitch) {
             lastForegroundPackage = packageName
-            if (packageName != SETTINGS_PACKAGE && packageName != OPLUS_BATTERY_PACKAGE) {
+            if (packageName !in SETTINGS_LIKE_PACKAGES) {
                 settingsGuardUnlocked = false
                 onGuardedSettingsScreen = false
+                onGuardedNetworkScreen = false
                 storageGuardUnlocked = false
                 onGuardedStorageScreen = false
                 storageTitledScreen = false
@@ -698,8 +725,8 @@ class ContentGuardService : AccessibilityService() {
             // Left the guarded app (or Settings) while its password overlay
             // was up: take the overlay down so it doesn't sit over the next
             // app. Re-entering re-shows it via the gates below.
-            if (passwordGuardOverlay.isVisible() && packageName != SETTINGS_PACKAGE &&
-                packageName != OPLUS_BATTERY_PACKAGE && packageName != passwordGuardTarget
+            if (passwordGuardOverlay.isVisible() && packageName !in SETTINGS_LIKE_PACKAGES &&
+                packageName != passwordGuardTarget
             ) {
                 passwordGuardTarget = null
                 serviceScope.launch(Dispatchers.Main) { passwordGuardOverlay.hide() }
@@ -762,6 +789,29 @@ class ContentGuardService : AccessibilityService() {
                 guardedAppLabels().any { screenText.contains(it) }
         }
 
+        // GATE_NETWORK_GUARD detection: Wi-Fi proxy (Manual / Proxy
+        // Auto-Config) and mobile APN editing. Neither screen has a usable
+        // title (the Wi-Fi page is titled with the network's name, and APN
+        // screens move between packages across ColorOS versions), so this
+        // reads screen content - but only in the system packages that host
+        // these settings, never in ordinary apps.
+        if (packageName in NETWORK_SETTINGS_PACKAGES) {
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                val title = event.text.joinToString(" ").lowercase()
+                if (prefs.verboseLogging) DebugLogBuffer.add(TAG, "NETWORK_GUARD_DEBUG pkg=$packageName title=$title")
+                onGuardedNetworkScreen = isNetworkGuardedTitle(title) || isNetworkGuardedContent()
+                lastNetworkScanAt = System.currentTimeMillis()
+            } else if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && !onGuardedNetworkScreen &&
+                prefs.hasPassword()
+            ) {
+                val now = System.currentTimeMillis()
+                if (now - lastNetworkScanAt >= NETWORK_SCAN_MIN_INTERVAL_MS) {
+                    lastNetworkScanAt = now
+                    onGuardedNetworkScreen = isNetworkGuardedContent()
+                }
+            }
+        }
+
         // GATE_APP_GUARD: a whole app the user put on the password-protected
         // list (Security tab). Only on a window change or while it's
         // already the foreground app - a background event from it (a
@@ -782,12 +832,14 @@ class ContentGuardService : AccessibilityService() {
             return
         }
 
-        if ((packageName == SETTINGS_PACKAGE || packageName == OPLUS_BATTERY_PACKAGE) &&
-            onGuardedSettingsScreen && prefs.hasPassword() && !settingsGuardEffectivelyUnlocked()
+        if (packageName in SETTINGS_LIKE_PACKAGES &&
+            (onGuardedSettingsScreen || onGuardedNetworkScreen) && prefs.hasPassword() &&
+            !settingsGuardEffectivelyUnlocked()
         ) {
             if (!passwordGuardOverlay.isVisible() || passwordGuardTarget != null) {
                 passwordGuardTarget = null
-                val line = "[$packageName] exit@GATE_SETTINGS_GUARD"
+                val gate = if (onGuardedNetworkScreen) "GATE_NETWORK_GUARD" else "GATE_SETTINGS_GUARD"
+                val line = "[$packageName] exit@$gate"
                 Log.i(TAG, line)
                 DebugLogBuffer.add(TAG, line)
                 // If a cooldown from an earlier correct password is already
@@ -1837,6 +1889,42 @@ class ContentGuardService : AccessibilityService() {
         // SETTINGS_PACKAGE this can't be told apart by title at all; see
         // the content-based check at the call site instead.
         private const val OPLUS_BATTERY_PACKAGE = "com.oplus.battery"
+
+        // System packages that host Wi-Fi proxy and APN settings. ColorOS
+        // 13+ moved Wi-Fi/SIM pages out of com.android.settings into
+        // com.oplus.wirelesssettings; APN screens live in com.android.phone
+        // on some builds. If a screen isn't caught, turn on verbose logging
+        // and look for NETWORK_GUARD_DEBUG lines to find its package.
+        private val NETWORK_SETTINGS_PACKAGES = setOf(
+            SETTINGS_PACKAGE,
+            "com.oplus.wirelesssettings",
+            "com.android.phone",
+            "com.android.networksettings",
+        )
+
+        // Every package a guarded Settings screen can be in - leaving one
+        // for another of these is not "leaving Settings".
+        private val SETTINGS_LIKE_PACKAGES = NETWORK_SETTINGS_PACKAGES + OPLUS_BATTERY_PACKAGE
+
+        // Titles: "Access point names" (APN list), "Edit access point", and a
+        // separate "Proxy" page on builds that open one.
+        private val NETWORK_GUARDED_TITLE_MARKERS = listOf("access point", "proxy")
+        // Content markers must only appear while a proxy/APN is being edited:
+        // the SIM page itself lists an "Access point names" entry, and Wi-Fi's
+        // "About this network" shows a "Proxy: None" row, and neither should
+        // be blocked just for being viewed. Proxy fields (and the drop-down's
+        // "Proxy Auto-Config" option) only appear once a proxy is chosen; the
+        // APN editor is recognised by fields only it has.
+        private val NETWORK_GUARDED_CONTENT_MARKERS = listOf(
+            "proxy hostname", "proxy host name", "proxy port", "proxy auto-config", "pac url",
+            "bypass proxy", "mmsc", "mms proxy", "apn type", "apn protocol",
+        )
+        // "APN"/"APNs" as a whole word, so it can't match inside other words.
+        private val APN_WORD = Regex("\\bapns?\\b")
+
+        // Content-change events fire constantly while Settings scrolls; one
+        // scan per window of this length is plenty to catch fields appearing.
+        private const val NETWORK_SCAN_MIN_INTERVAL_MS = 400L
 
         // See heartbeatLoop and PrefsRepository.lastHeartbeatAtMillis. Cheap
         // enough at this cadence to run indefinitely regardless of screen
