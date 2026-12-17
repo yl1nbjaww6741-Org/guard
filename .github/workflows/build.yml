@@ -236,8 +236,12 @@ jobs:
           set -euo pipefail
           APK=app/build/outputs/apk/release/app-release.apk
           test -f "$APK" || { echo "::error::no signed release APK (unsigned builds are named app-release-unsigned.apk)"; exit 1; }
-          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          "$APKSIGNER" verify --print-certs "$APK" | grep -E "Signer #1 certificate (DN|SHA-256)"
+          # Pinned to the build-tools this workflow installs; the runner image
+          # also carries newer ones whose output format differs. verify's exit
+          # status is the check; the cert print is for the log only.
+          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          "$APKSIGNER" verify "$APK"
+          "$APKSIGNER" verify --print-certs "$APK" | grep -i "certificate" || true
           cp "$APK" ContentGuard.apk
 
       # Publishes to a single rolling "latest" GitHub Release instead of an
