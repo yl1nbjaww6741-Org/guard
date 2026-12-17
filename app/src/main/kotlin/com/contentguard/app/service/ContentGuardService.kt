@@ -42,6 +42,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.coroutineContext
 
 /**
@@ -61,6 +62,7 @@ class ContentGuardService : AccessibilityService() {
     private lateinit var nsfwClassifier: NsfwClassifier
     private lateinit var overlay: BlurOverlayController
     private lateinit var passwordGuardOverlay: PasswordGuardOverlayController
+    private lateinit var storageGuardOverlay: PasswordGuardOverlayController
     private val frameDiffGate = FrameDiffGate()
 
     // Gate 5b's probe pacing and per-window verdict cache. Touched only from
@@ -85,6 +87,19 @@ class ContentGuardService : AccessibilityService() {
     private var lastForegroundPackage: String? = null
     private var settingsGuardUnlocked = false
     private var onGuardedSettingsScreen = false
+
+    // GATE_STORAGE_GUARD state - deliberately separate from the settings
+    // guard above: getting past App info (password + its own configurable
+    // delay) must not also unlock the Storage usage page, which always
+    // needs the password plus a fixed 24h wait. See
+    // PrefsRepository.storageGuardCooldownEligibleAtMillis.
+    private var storageGuardUnlocked = false
+    private var onGuardedStorageScreen = false
+    // Window title looked like a storage page, but its content (app name +
+    // Clear cache button) may not have been laid out yet when the
+    // TYPE_WINDOW_STATE_CHANGED fired - keep re-checking content-change
+    // events until it either matches or the user leaves.
+    private var storageTitledScreen = false
 
     // Only touched from the single consumeFrames coroutine, so no
     // synchronization needed - see processFrame's pre-scan gate.
@@ -275,6 +290,37 @@ class ContentGuardService : AccessibilityService() {
             onCancelCooldown = {
                 prefs.clearSettingsGuardCooldown()
                 val line = "SETTINGS_GUARD_COOLDOWN_CANCELLED"
+                Log.i(TAG, line)
+                DebugLogBuffer.add(TAG, line)
+                performGlobalAction(GLOBAL_ACTION_HOME)
+            },
+        )
+
+        storageGuardOverlay = PasswordGuardOverlayController(
+            service = this,
+            onVerify = { entered -> prefs.verifyPassword(entered) },
+            // Always password + 24h, independent of delayBeforeUnlockEnabled.
+            onUnlocked = {
+                val now = System.currentTimeMillis()
+                var eligibleAt = prefs.storageGuardCooldownEligibleAtMillis
+                if (eligibleAt == 0L) {
+                    eligibleAt = now + PrefsRepository.STORAGE_GUARD_DELAY_MS
+                    prefs.storageGuardCooldownEligibleAtMillis = eligibleAt
+                    val line = "STORAGE_GUARD_COOLDOWN_STARTED eligibleAt=$eligibleAt"
+                    Log.i(TAG, line)
+                    DebugLogBuffer.add(TAG, line)
+                }
+                if (now >= eligibleAt) {
+                    prefs.clearStorageGuardCooldown()
+                    storageGuardUnlocked = true
+                } else {
+                    storageGuardOverlay.showCooldown(formatCooldownRemaining(eligibleAt - now))
+                }
+            },
+            onCancelled = { performGlobalAction(GLOBAL_ACTION_HOME) },
+            onCancelCooldown = {
+                prefs.clearStorageGuardCooldown()
+                val line = "STORAGE_GUARD_COOLDOWN_CANCELLED"
                 Log.i(TAG, line)
                 DebugLogBuffer.add(TAG, line)
                 performGlobalAction(GLOBAL_ACTION_HOME)
@@ -478,6 +524,43 @@ class ContentGuardService : AccessibilityService() {
         return if (remaining > 0) formatCooldownRemaining(remaining) else null
     }
 
+    /** Storage-page counterpart of [settingsGuardEffectivelyUnlocked]. */
+    private fun storageGuardEffectivelyUnlocked(): Boolean {
+        if (storageGuardUnlocked) return true
+        val eligibleAt = prefs.storageGuardCooldownEligibleAtMillis
+        if (eligibleAt != 0L && System.currentTimeMillis() >= eligibleAt) {
+            prefs.clearStorageGuardCooldown()
+            storageGuardUnlocked = true
+            val line = "STORAGE_GUARD_COOLDOWN_ELAPSED - screen unlocked"
+            Log.i(TAG, line)
+            DebugLogBuffer.add(TAG, line)
+            return true
+        }
+        return false
+    }
+
+    private fun storageGuardCooldownMessageIfPending(): String? {
+        val eligibleAt = prefs.storageGuardCooldownEligibleAtMillis
+        if (eligibleAt == 0L) return null
+        val remaining = eligibleAt - System.currentTimeMillis()
+        return if (remaining > 0) formatCooldownRemaining(remaining) else null
+    }
+
+    /**
+     * Is the active window ContentGuard's own per-app storage page? Needs
+     * both the app's name and one of the page's clear buttons, so neither
+     * the device-wide Storage overview (which lists apps but has no per-app
+     * Clear cache button) nor another app's storage page matches.
+     */
+    private fun isContentGuardStoragePage(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val text = NodeInspector.scan(root).visibleText.lowercase()
+        @Suppress("DEPRECATION")
+        root.recycle()
+        return text.contains("contentguard") &&
+            STORAGE_PAGE_BUTTON_MARKERS.any { text.contains(it) }
+    }
+
     private fun formatCooldownRemaining(ms: Long): String {
         val totalSeconds = ms / 1000
         val hours = totalSeconds / 3600
@@ -515,6 +598,9 @@ class ContentGuardService : AccessibilityService() {
             if (packageName != SETTINGS_PACKAGE && packageName != OPLUS_BATTERY_PACKAGE) {
                 settingsGuardUnlocked = false
                 onGuardedSettingsScreen = false
+                storageGuardUnlocked = false
+                onGuardedStorageScreen = false
+                storageTitledScreen = false
             }
             if (overlay.isVisible() && !prefs.isLockedOut(packageName)) {
                 serviceScope.launch(Dispatchers.Main) { overlay.hide() }
@@ -529,6 +615,30 @@ class ContentGuardService : AccessibilityService() {
         if (packageName == SETTINGS_PACKAGE && event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val screenTitle = event.text.joinToString(" ").lowercase()
             onGuardedSettingsScreen = GUARDED_SETTINGS_TITLE_MARKERS.any { screenTitle.contains(it) }
+            // Storage usage page (Settings > Apps > ContentGuard > Storage).
+            // Its title is generic ("Storage usage" / "Storage & cache"),
+            // shared by every app's page, so like the ColorOS battery page
+            // it has to be confirmed from content - see
+            // isContentGuardStoragePage.
+            storageTitledScreen = screenTitle.contains("storage")
+            onGuardedStorageScreen = storageTitledScreen && prefs.hasPassword() && isContentGuardStoragePage()
+        } else if (packageName == SETTINGS_PACKAGE && storageTitledScreen && !onGuardedStorageScreen &&
+            event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && prefs.hasPassword()
+        ) {
+            onGuardedStorageScreen = isContentGuardStoragePage()
+        }
+
+        if (packageName == SETTINGS_PACKAGE && onGuardedStorageScreen && prefs.hasPassword() &&
+            !storageGuardEffectivelyUnlocked()
+        ) {
+            if (!storageGuardOverlay.isVisible()) {
+                val line = "[$packageName] exit@GATE_STORAGE_GUARD"
+                Log.i(TAG, line)
+                DebugLogBuffer.add(TAG, line)
+                val cooldownMessage = storageGuardCooldownMessageIfPending()
+                serviceScope.launch(Dispatchers.Main) { storageGuardOverlay.show(cooldownMessage) }
+            }
+            return
         }
 
         // OPLUS_BATTERY_PACKAGE can't use the title check above - real-
@@ -849,7 +959,7 @@ class ContentGuardService : AccessibilityService() {
         // typing, with no app ever opened. A keyboard's own window is
         // never content worth scoring regardless of scope mode.
         if (windowId != null && !isApplicationWindow(windowId)) return
-        if (onGuardedSettingsScreen || prefs.isLockedOut(pkg) || !scopePolicy.shouldMonitor(pkg)) return
+        if (onGuardedSettingsScreen || onGuardedStorageScreen || prefs.isLockedOut(pkg) || !scopePolicy.shouldMonitor(pkg)) return
         frameChannel.trySend(FrameRequest(pkg))
     }
 
@@ -1155,7 +1265,40 @@ class ContentGuardService : AccessibilityService() {
             prefs.recordInference((System.nanoTime() - inferenceStartNanos) / 1_000_000)
             if (prefs.verboseLogging) DebugLogBuffer.add(TAG, "[$pkg] captureMs=$captureMs")
 
-            val blocked = score >= prefs.nsfwThreshold
+            var blocked = score >= prefs.nsfwThreshold
+            var decisionDetail = nsfwClassifier.lastDecisionDetail()
+
+            // Second look. A real-device false positive (a raw-beef cooking
+            // reel scored MALE_GENITALIA_EXPOSED=0.70 on one frame, while the
+            // same reel's other frames scored at most 0.03 for that label
+            // under every shift/zoom/flip tried offline) showed the small
+            // NudeNet model can flicker a block-level detection onto a single
+            // video frame. Real explicit content stays on screen. So a block
+            // below CONFIRM_BYPASS_CONFIDENCE has to be reproduced on a fresh
+            // capture of the same region a moment later; one at or above it
+            // blocks immediately, exactly as before.
+            if (blocked) {
+                val confidence = nsfwClassifier.lastBlockConfidence(score)
+                if (confidence < CONFIRM_BYPASS_CONFIDENCE) {
+                    // Bounded well inside PROCESS_FRAME_TIMEOUT_MS: hitting
+                    // that outer timeout would drop the frame - i.e. not
+                    // block - so running out of time here must count as
+                    // confirmed instead (fail closed).
+                    var confirmTimedOut = true
+                    val confirmed = withTimeoutOrNull(CONFIRM_BUDGET_MS) {
+                        confirmBlock(pkg, cropRegion).also { confirmTimedOut = false }
+                    }
+                    val confirmation = if (confirmTimedOut) "unverifiable - second look timed out" else confirmed
+                    if (confirmation == null) {
+                        blocked = false
+                        val line = "[$pkg] BLOCK_NOT_CONFIRMED first=[$decisionDetail] - second look was clean"
+                        Log.i(TAG, line)
+                        DebugLogBuffer.add(TAG, line)
+                    } else {
+                        decisionDetail = "$decisionDetail confirmed=[$confirmation]"
+                    }
+                }
+            }
             // Only a real inference ever updates the cache - a skip must
             // never be recorded as if it were a fresh observation, or a
             // stale hash could compound across cycles.
@@ -1168,11 +1311,49 @@ class ContentGuardService : AccessibilityService() {
                 return
             }
 
-            handleBlock(pkg, "score=$score")
+            handleBlock(pkg, if (decisionDetail != null) "score=$score $decisionDetail" else "score=$score")
         } finally {
             if (analysisBitmap !== bitmap) analysisBitmap.recycle()
             bitmap.recycle()
         }
+    }
+
+    /**
+     * Re-captures [cropRegion] after a short pause and re-runs the skin crop
+     * and classifier on it. Returns the classifier's decision detail if the
+     * fresh frame also blocks, or null if it came back clean. Fails closed:
+     * if no second frame can be captured at all, the original block stands
+     * (returned as a non-null "unverifiable" detail), so a capture failure
+     * can never turn into a way past the filter.
+     */
+    private suspend fun confirmBlock(pkg: String, cropRegion: Rect?): String? {
+        repeat(CONFIRM_MAX_ATTEMPTS) {
+            delay(CONFIRM_DELAY_MS)
+            val capture = screenCapturer.captureDownscaled(cropRegion = cropRegion, ignoreThrottle = true)
+            if (capture !is ScreenCapturer.CaptureResult.Success) return@repeat
+            val bitmap = capture.bitmap
+            prefs.recordScreenshot()
+            try {
+                val skin = SkinTonePrefilter.analyze(bitmap)
+                if (!skin.hasSkin) return null
+                val analysis = skin.region?.let { cropToRegion(bitmap, it) } ?: bitmap
+                try {
+                    val startNanos = System.nanoTime()
+                    val score = nsfwClassifier.scoreNsfw(analysis, pkg)
+                    prefs.recordInference((System.nanoTime() - startNanos) / 1_000_000)
+                    return if (score >= prefs.nsfwThreshold) {
+                        nsfwClassifier.lastDecisionDetail() ?: "score=$score"
+                    } else {
+                        null
+                    }
+                } finally {
+                    if (analysis !== bitmap) analysis.recycle()
+                }
+            } finally {
+                bitmap.recycle()
+            }
+        }
+        return "unverifiable - no second frame captured"
     }
 
     /**
@@ -1436,6 +1617,7 @@ class ContentGuardService : AccessibilityService() {
         super.onDestroy()
         if (::overlay.isInitialized && overlay.isVisible()) overlay.hide()
         if (::passwordGuardOverlay.isInitialized && passwordGuardOverlay.isVisible()) passwordGuardOverlay.hide()
+        if (::storageGuardOverlay.isInitialized && storageGuardOverlay.isVisible()) storageGuardOverlay.hide()
         if (::nsfwClassifier.isInitialized) nsfwClassifier.close()
         if (::prefs.isInitialized) prefs.flushUsageStats()
         // Nulled after unregistering, not just unregistered: the registration
@@ -1464,6 +1646,15 @@ class ContentGuardService : AccessibilityService() {
         // constant rather than the tunable interval, so the recovery path
         // can't fault on the same state the tick just faulted on.
         private const val RECHECK_ERROR_BACKOFF_MS = 5_000L
+
+        // See the "second look" comment in processFrame. Blocks whose
+        // triggering detection is at least this confident skip confirmation.
+        private const val CONFIRM_BYPASS_CONFIDENCE = 0.85f
+        // Above the platform's ~333ms takeScreenshot floor, so the
+        // confirming capture isn't refused for asking too soon.
+        private const val CONFIRM_DELAY_MS = 400L
+        private const val CONFIRM_MAX_ATTEMPTS = 3
+        private const val CONFIRM_BUDGET_MS = 6_000L
 
         // See consumeFrames' doc comment. Well above any real frame - the
         // capture timeout alone (ScreenCapturer.SCREENSHOT_CALLBACK_TIMEOUT_MS,
@@ -1497,6 +1688,11 @@ class ContentGuardService : AccessibilityService() {
         // self-healing counterpart, which is exactly why it still needs
         // this gate.
         private val GUARDED_SETTINGS_TITLE_MARKERS = listOf("device admin", "contentguard")
+
+        // Buttons only the per-app storage page has - see
+        // isContentGuardStoragePage. "clear storage" is AOSP's wording for
+        // what ColorOS/OxygenOS calls "Clear data".
+        private val STORAGE_PAGE_BUTTON_MARKERS = listOf("clear cache", "clear data", "clear storage")
 
         // One refresh per install batch instead of one per package - see
         // registerPackageChangeReceiver. Long enough to straddle the gaps
