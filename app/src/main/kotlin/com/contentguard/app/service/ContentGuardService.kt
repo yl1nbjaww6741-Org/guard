@@ -676,7 +676,8 @@ class ContentGuardService : AccessibilityService() {
         val text = NodeInspector.scan(root).visibleText.lowercase()
         @Suppress("DEPRECATION")
         root.recycle()
-        return NETWORK_GUARDED_CONTENT_MARKERS.any { text.contains(it) }
+        return NETWORK_GUARDED_CONTENT_MARKERS.any { text.contains(it) } ||
+            (text.contains("proxy") && PROXY_FIELD_MARKERS.any { text.contains(it) })
     }
 
     private fun formatCooldownRemaining(ms: Long): String {
@@ -1919,6 +1920,12 @@ class ContentGuardService : AccessibilityService() {
             "proxy hostname", "proxy host name", "proxy port", "proxy auto-config", "pac url",
             "bypass proxy", "mmsc", "mms proxy", "apn type", "apn protocol",
         )
+        // ColorOS's Manual proxy fields, as seen on-device (2026-12): "Host
+        // Name" (hint "proxy.example.com"), "Port", and "Unused Sites" (its
+        // wording for the bypass list). Only counted together with "proxy"
+        // on the same screen, so a "Host name" field elsewhere isn't caught.
+        private val PROXY_FIELD_MARKERS = listOf("host name", "hostname", "unused sites", "proxy.example.com")
+
         // "APN"/"APNs" as a whole word, so it can't match inside other words.
         private val APN_WORD = Regex("\\bapns?\\b")
 
