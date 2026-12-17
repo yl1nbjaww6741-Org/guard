@@ -56,35 +56,55 @@ android {
     }
 
     signingConfigs {
-        // Overrides AGP's built-in "debug" config, which otherwise
-        // auto-generates a new ~/.android/debug.keystore per machine - on
-        // GitHub Actions that means a brand-new key on every run, so
-        // Android refuses to install a new build over the last one
-        // ("something went wrong") and forces an uninstall (wiping
-        // SharedPreferences - whitelist, threshold, etc). Committing a
-        // fixed keystore here means every CI run and every local build
-        // signs with the same key, so updates always install in place.
-        // Not a secret: debug-only, well-known store/key password, no
-        // real trust value - same convention as AGP's own default.
-        getByName("debug") {
-            storeFile = file("debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+        // The installable app is the `release` build, signed with a key that
+        // exists ONLY in the GitHub `release` environment's secrets (see
+        // .github/workflows/build.yml's publish job, which waits for
+        // approval before it can read them). Android only accepts an update
+        // signed with the same key as the installed app, so no build made
+        // anywhere else - a laptop, a Claude session, adb over USB - can
+        // replace the real app. That is the point: changing the app on the
+        // phone has to go through the gated release, not around it.
+        //
+        // History: until 2026-12 a fixed debug keystore was committed at
+        // app/debug.keystore and signed the installed app, so anyone with
+        // the repo could build an update that installed in place (which is
+        // how a one-off password reset was shipped). That key is still in
+        // git history, which is why the release key is a new one rather
+        // than that one moved into a secret.
+        //
+        // When the env vars are absent (every local build) the release
+        // build is simply left unsigned, and Android refuses to install it.
+        val releaseStore = System.getenv("CG_RELEASE_KEYSTORE")
+        if (!releaseStore.isNullOrBlank()) {
+            create("release") {
+                storeFile = file(releaseStore)
+                storePassword = System.getenv("CG_RELEASE_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("CG_RELEASE_KEY_ALIAS")
+                keyPassword = System.getenv("CG_RELEASE_KEY_PASSWORD")
+            }
         }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = true
+            // R8 shrinking stays off for now: the shipped app has only ever
+            // been tested unminified, and a stripped JNI/reflection class
+            // (ONNX Runtime, the accessibility services) would fail on the
+            // phone rather than here. Turn on only after testing a minified
+            // build on the device.
+            isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            signingConfig = signingConfigs.findByName("release")
         }
         debug {
+            // Development builds: a separate app (".dev") signed with each
+            // machine's own auto-generated debug key. They install alongside
+            // the real app and can never replace it.
             isMinifyEnabled = false
-            applicationIdSuffix = ".debug"
+            applicationIdSuffix = ".dev"
         }
     }
 

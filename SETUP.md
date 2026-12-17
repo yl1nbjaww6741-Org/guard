@@ -59,9 +59,11 @@ AGP/Kotlin/Compose/ONNX Runtime dependencies from Google's and Maven Central's
 repositories - this needs a normal, unrestricted internet connection.
 
 Output APK: `app/build/outputs/apk/debug/app-debug.apk` (package id
-`com.contentguard.app.debug` - the debug build type has an
-`applicationIdSuffix` so you can have both debug and release installed
-side by side).
+`com.contentguard.app.dev`). This is a **development build**: a separate
+app, signed with your machine's own auto-generated debug key, that installs
+alongside the real one and can never replace it. The real app
+(`com.contentguard.app`) only comes from the gated release - see "Release
+signing" below.
 
 `assets/320n.onnx` (gate 7's live model) is committed via Git LFS, so a
 checkout that fetched LFS builds a fully working APK. A checkout *without*
@@ -76,9 +78,11 @@ in `.github/workflows/build.yml`.
 
 ### Getting a build without building it yourself
 
-Every push to `main` triggers `.github/workflows/build.yml`, which builds
-the debug APK and publishes it to a single rolling GitHub Release tagged
-`latest-debug` (repo's Releases page) - not an Actions artifact. Actions
+Every push to the default branch that touches the app triggers
+`.github/workflows/build.yml`. Its `publish` job (approval-gated, in the
+`android-release` environment) builds the signed release APK and publishes
+it as `ContentGuard.apk` on a single rolling GitHub Release tagged `latest`
+(repo's Releases page) - not an Actions artifact. Actions
 artifacts are billed against a separate, small per-account storage quota
 that filled up fast under this project's push cadence
 ("Failed to CreateArtifact: Artifact storage quota has been hit", which
@@ -89,18 +93,52 @@ overwritten (`gh release upload ... --clobber`) on every run rather than
 creating a new release per push, so there's one stable URL to bookmark
 instead of a growing list.
 
-### Signing (why updates install in place)
+### Release signing (why only the gated release can update the app)
 
-`app/debug.keystore` is a committed, fixed debug signing key (see
-`build.gradle.kts`'s `signingConfigs`), overriding AGP's default behavior
-of auto-generating a new debug keystore per machine. Without this, every
-GitHub Actions run would sign the APK with a different key, and Android
-refuses to install a build over a previous install signed with a
-different key ("something went wrong" / `INSTALL_FAILED_UPDATE_INCOMPATIBLE`)
-- forcing an uninstall first, which wipes all `SharedPreferences` (scope
-mode, whitelist, threshold, lockout duration, usage stats). With every
-build signed identically, `adb install -r` (or tapping a downloaded APK
-again) always updates in place and every setting survives.
+Android installs an update only if it is signed with the same key as the
+installed app. So whoever can sign with that key can change the app on the
+phone - including removing its protections. That key therefore lives
+**only** in the GitHub `android-release` environment's secrets, which only
+the approval-gated `publish` job can read, and only on the default branch.
+Any other build (a laptop, a Claude session, adb) comes out unsigned or
+signed with a different key, and the phone refuses it
+(`INSTALL_FAILED_UPDATE_INCOMPATIBLE` / "App not installed").
+
+Until 2026-12 a fixed debug key was committed at `app/debug.keystore` and
+signed the installed app (`com.contentguard.app.debug`), so any checkout
+could build an in-place update; that is how a one-off password reset was
+shipped. That key is still in git history, which is why the release key is
+a new one and the app moved to `com.contentguard.app` (one reinstall).
+
+**Environment setup** (Settings > Environments > New environment
+`android-release`):
+- Required reviewers: you (or someone you trust).
+- Deployment branches and tags: "Selected branches and tags", add only
+  `claude/contentguard-macos-phase-0-47king`.
+- Optional: a wait timer (e.g. 1440 minutes) so even an approved release
+  takes 24h, matching the dashboard's ratchet.
+- Secrets: `CG_RELEASE_KEYSTORE_BASE64`, `CG_RELEASE_KEYSTORE_PASSWORD`,
+  `CG_RELEASE_KEY_ALIAS` (`contentguard`), `CG_RELEASE_KEY_PASSWORD` (same
+  as the keystore password - PKCS12 uses one password).
+
+**Generating the key** (once, on the Mac - `/usr/bin/openssl` is Apple's,
+so Santa allows it):
+
+```bash
+cd ~ && umask 077
+openssl req -x509 -newkey rsa:4096 -sha256 -days 10950 -nodes \
+  -subj "/CN=ContentGuard Android" -keyout cg-key.pem -out cg-cert.pem
+openssl pkcs12 -export -inkey cg-key.pem -in cg-cert.pem -name contentguard \
+  -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1 \
+  -out cg-android-release.p12      # prompts for the password
+rm -P cg-key.pem cg-cert.pem
+base64 -i cg-android-release.p12 | pbcopy   # paste as CG_RELEASE_KEYSTORE_BASE64
+```
+
+Keep one offline backup of `cg-android-release.p12` + its password (USB
+stick in a drawer, or with the person who approves releases), then
+`rm -P` the copy in `~`. Losing it means the app can never be updated
+again without an uninstall (which wipes its settings). Never commit it.
 
 ### Downgrade protection
 
@@ -123,14 +161,14 @@ bypass than resurfacing a saved APK file.
 ## 3. Install + enable, via adb
 
 ```bash
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r ContentGuard.apk   # from the `latest` release
 ```
 
 ### Enable the accessibility service without tapping through the UI
 
 ```bash
 adb shell settings put secure enabled_accessibility_services \
-  com.contentguard.app.debug/com.contentguard.app.service.ContentGuardService
+  com.contentguard.app/com.contentguard.app.service.ContentGuardService
 
 adb shell settings put secure accessibility_enabled 1
 ```
@@ -145,8 +183,8 @@ Caveats:
   approach doesn't stick, open Settings > Accessibility > ContentGuard
   manually once; after that first manual grant it should persist across
   `adb`-driven toggles.
-- For the release build (no `.debug` suffix), use
-  `com.contentguard.app/com.contentguard.app.service.ContentGuardService`.
+- For a development build, use
+  `com.contentguard.app.dev/com.contentguard.app.service.ContentGuardService`.
 
 ### Accessibility watchdog (survives ColorOS "Hide apps")
 
@@ -160,10 +198,10 @@ confirmed to survive the identical action on the same device. This needs
 one more one-time grant, same pattern as enabling accessibility itself:
 
 ```bash
-adb shell pm grant com.contentguard.app.debug android.permission.WRITE_SECURE_SETTINGS
+adb shell pm grant com.contentguard.app android.permission.WRITE_SECURE_SETTINGS
 ```
 
-(drop `.debug` for the release build, same as above). Without this grant,
+(`com.contentguard.app.dev` for a development build). Without this grant,
 the watchdog fails closed - it logs a warning and does nothing, rather
 than crashing - so the rest of the app works normally either way; this
 permission only affects whether "Hide apps" specifically gets undone
@@ -174,7 +212,7 @@ granted - same reasoning as the password-gated Settings/Accessibility
 screens elsewhere in this project. If you ever need to genuinely disable
 ContentGuard's accessibility (not just hide the app), stop
 `AccessibilityWatchdogService` itself first
-(`adb shell am stopservice com.contentguard.app.debug/com.contentguard.app.service.AccessibilityWatchdogService`),
+(`adb shell am stopservice com.contentguard.app/com.contentguard.app.service.AccessibilityWatchdogService`),
 or it will just restore the setting again on its next check.
 
 #### Persisting other apps' accessibility services too
@@ -1250,7 +1288,7 @@ off-switch for incognito detection, no way to disable the accessibility
 watchdog from Settings) - but none of that stops someone from just asking
 Claude Code (or editing the Kotlin directly) to loosen a threshold and
 push a new build. The gap is closed at the CI/release level instead:
-nothing reaches the real `latest-debug` release, the real deployed
+nothing reaches the real `latest` release, the real deployed
 Worker, or the real remote D1 database, without the account owner
 (`yl1nbjaww6741` - the real GitHub account, confirmed via this repo's own
 collaborator list, `role_name: admin`) actually approving it.
@@ -1275,7 +1313,7 @@ paid-plan reason, but now at least accurate if that ever changes.
 **What's actually live**: `build.yml` is split into two jobs. `build`
 always runs immediately on every push to `main` - compiles the APK, no
 gate, so there's a fast pass/fail signal same as before. `publish`
-(the job that actually creates/updates the `latest-debug` release) targets
+(the job that actually creates/updates the `latest` release) targets
 a GitHub *environment* named `release` with a required reviewer - this is
 a deployment protection rule, a different feature from branch protection,
 and is not gated behind a paid plan the way branch protection is on
@@ -1289,6 +1327,11 @@ cheap. The `publish` job pauses in the Actions run's own UI until the
 named reviewer clicks approve; nothing about pushing to `main` itself
 is blocked, but the push alone doesn't produce a usable build - only an
 approved `publish` job does.
+
+_Update 2026-12: the APK `publish` job now targets its own environment,
+`android-release` (same required reviewer, deployment restricted to the
+default branch), because it holds the release signing key - see "Release
+signing" near the top. It builds from the default branch, not `main`._
 
 **Extended to every other consequential workflow, same mechanism, same
 reviewer, no new setup needed**: the APK isn't the only thing a push to
@@ -1333,7 +1376,7 @@ right away, but the workflow run sits at `publish` marked "Waiting" until
 the reviewer opens that run in the Actions tab and approves it - GitHub
 notifies them the same way it would for any requested review, subject to
 their own notification settings actually being on. Only after that
-approval does the APK actually land on the `latest-debug` release URL
+approval does the APK actually land on the `latest` release URL
 people download from.
 
 _Live test (2026-07-17): confirming the required-reviewer gate holds after re-save._

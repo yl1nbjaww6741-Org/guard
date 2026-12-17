@@ -2,7 +2,17 @@ name: Build APK
 
 on:
   push:
-    branches: [main]
+    # The default branch carries the Android app now; main is frozen at the
+    # old Android-only line (see CLAUDE.md).
+    branches:
+      - claude/contentguard-macos-phase-0-47king
+    paths:
+      - "app/**"
+      - "build.gradle.kts"
+      - "settings.gradle.kts"
+      - "gradle.properties"
+      - "gradle/**"
+      - ".github/workflows/build.yml"
   workflow_dispatch:
 
 # Needed to create/update the rolling release + upload its asset below -
@@ -85,14 +95,25 @@ jobs:
   # pauses here until that person approves it from the Actions run's own
   # UI - independent of branch protection on main (which needs a paid plan
   # to enforce on a private repo; environment protection rules do not).
-  # Nothing reaches the real latest-debug release, and nothing is
+  # Nothing reaches the real `latest` release, and nothing is
   # installable, without a human actually approving this specific job -
   # build above running green is a signal to help them decide, not a
   # requirement gating whether they can approve.
+  #
+  # Signing: the installable app is the `release` build, signed with a key
+  # that exists only in the `android-release` environment's secrets - a
+  # separate environment from `release` (Worker/Mac/D1), allowed to deploy
+  # from the default branch only, so no other branch or tag can reach the
+  # key. Android accepts an update only if it carries the installed app's
+  # signature, so this approved job is the one way to change the app on the
+  # phone. Secrets (see SETUP.md "Release signing"):
+  #   CG_RELEASE_KEYSTORE_BASE64, CG_RELEASE_KEYSTORE_PASSWORD,
+  #   CG_RELEASE_KEY_ALIAS, CG_RELEASE_KEY_PASSWORD
   publish:
     needs: build
+    if: github.ref == 'refs/heads/claude/contentguard-macos-phase-0-47king'
     runs-on: ubuntu-latest
-    environment: release
+    environment: android-release
     steps:
       - name: Free disk space
         run: |
@@ -193,34 +214,51 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build debug APK
-        run: ./gradlew assembleDebug --stacktrace
+      - name: Build signed release APK
+        env:
+          KEYSTORE_B64: ${{ secrets.CG_RELEASE_KEYSTORE_BASE64 }}
+          CG_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.CG_RELEASE_KEYSTORE_PASSWORD }}
+          CG_RELEASE_KEY_ALIAS: ${{ secrets.CG_RELEASE_KEY_ALIAS }}
+          CG_RELEASE_KEY_PASSWORD: ${{ secrets.CG_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::CG_RELEASE_KEYSTORE_BASE64 is not set in the android-release environment"
+            exit 1
+          fi
+          export CG_RELEASE_KEYSTORE="$RUNNER_TEMP/release.p12"
+          echo "$KEYSTORE_B64" | base64 -d > "$CG_RELEASE_KEYSTORE"
+          ./gradlew assembleRelease --stacktrace
+          rm -f "$CG_RELEASE_KEYSTORE"
 
-      # Publishes to a single rolling "latest-debug" GitHub Release instead
-      # of an Actions artifact. Release assets are billed against the
-      # repo's normal storage, not the separate Actions artifact storage
-      # quota. Uses the `gh` CLI (preinstalled on GitHub-hosted runners,
-      # already authenticated via GITHUB_TOKEN) directly instead of a
-      # third-party release action, matching this workflow's existing
-      # preference for official/well-known actions only. One tag/release
-      # ("latest-debug") is created once and its asset is replaced
-      # (--clobber) on every run, so there's a single stable URL to
-      # bookmark rather than a new release cluttering the list on every
-      # push.
+      - name: Check the APK is signed
+        run: |
+          set -euo pipefail
+          APK=app/build/outputs/apk/release/app-release.apk
+          test -f "$APK" || { echo "::error::no signed release APK (unsigned builds are named app-release-unsigned.apk)"; exit 1; }
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs "$APK" | grep -E "Signer #1 certificate (DN|SHA-256)"
+          cp "$APK" ContentGuard.apk
+
+      # Publishes to a single rolling "latest" GitHub Release instead of an
+      # Actions artifact (artifact storage quota - see the build job's note).
+      # One tag is created once and its asset replaced (--clobber) on every
+      # run, so there is one stable URL to bookmark. The old "latest-debug"
+      # release holds the previous, differently-signed app; it is not
+      # updated any more.
       - name: Publish APK to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          APK_PATH=$(ls app/build/outputs/apk/debug/*.apk | head -1)
-          TAG="latest-debug"
+          TAG="latest"
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$TAG" \
               --repo "$GITHUB_REPOSITORY" \
-              --title "ContentGuard debug build (rolling)" \
-              --notes "Automated debug build - always reflects the latest push to main, not a versioned release." \
+              --title "ContentGuard (rolling release)" \
+              --notes "Signed release build." \
               --prerelease
           fi
-          gh release upload "$TAG" "$APK_PATH" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" ContentGuard.apk --repo "$GITHUB_REPOSITORY" --clobber
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
-            --notes "Automated debug build from commit ${GITHUB_SHA} - always reflects the latest push to main, not a versioned release."
+            --notes "Signed release build from commit ${GITHUB_SHA}."
