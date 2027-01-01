@@ -7,9 +7,9 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
-import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.WindowManager.LayoutParams
@@ -43,10 +43,18 @@ class LockService : AccessibilityService() {
     private var className = ""
     private var checksLeft = 0
     private var blankReads = 0
+    private var away = false // another app, or Recents, is in front of Settings
+    private var blocked = false // the last Settings page read was off limits
+    private var backsLeft = 0
+    private var lastBackAt = 0L
+    private var pollsLeft = 0
 
     private val check = Runnable { checkShielded() }
-    private val recheck = Runnable {
-        if (locked && !promptUp && rootPackage() == pkg && sensitive()) showPrompt()
+    private val returnPoll = object : Runnable {
+        override fun run() {
+            settingsReturned()
+            if (away && pollsLeft-- > 0) handler.postDelayed(this, POLL_MS)
+        }
     }
     private val observer = object : ContentObserver(handler) {
         override fun onChange(selfChange: Boolean) = restoreServices()
@@ -74,6 +82,7 @@ class LockService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) return settingsReturned()
         val from = event.packageName?.toString() ?: return
         val opened = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
         if (!ScreenRules.watches(from)) {
@@ -89,26 +98,73 @@ class LockService : AccessibilityService() {
             pkg = from
             title = event.text.joinToString(" ")
             className = event.className?.toString().orEmpty()
-        } else if (from != pkg) {
+            away = false
+        } else if (from != pkg || away) {
             return
         }
-        if (promptUp) return
-        if (opened && ScreenRules.shieldFirst(from)) raiseShield()
-        if (sensitive()) return showPrompt()
-        if (opened && shieldUp) {
-            checksLeft = CHECKS
-            blankReads = 0
-            handler.removeCallbacks(check)
-            handler.postDelayed(check, CHECK_MS)
+        if (opened && ScreenRules.shieldFirst(from) && !promptUp) raiseShield()
+        blocked = sensitive()
+        when {
+            blocked && !promptUp -> block()
+            blocked && opened -> closePage() // backed out onto another blocked page
+            opened && shieldUp -> startChecks()
         }
     }
 
+    private fun startChecks() {
+        checksLeft = CHECKS
+        blankReads = 0
+        handler.removeCallbacks(check)
+        handler.postDelayed(check, CHECK_MS)
+    }
+
+    /** Covers the page and also closes it, so Recents has nothing to reopen. */
+    private fun block() {
+        blocked = true
+        backsLeft = MAX_BACKS
+        showPrompt()
+        closePage()
+    }
+
+    private fun closePage() {
+        if (backsLeft-- <= 0) return
+        lastBackAt = SystemClock.elapsedRealtime()
+        performGlobalAction(GLOBAL_ACTION_BACK)
+    }
+
     private fun leave() {
+        // Our own Back can exit Settings; keep the message up when it does.
+        if (promptUp && SystemClock.elapsedRealtime() - lastBackAt < 1500) return
+        away = true
         lowerShield()
         hidePrompt()
-        // A half-finished home swipe can fire this while Settings stays open.
-        handler.removeCallbacks(recheck)
-        handler.postDelayed(recheck, 400)
+        // Coming back from Recents may not report a new page, so watch for it.
+        pollsLeft = MAX_POLLS
+        handler.removeCallbacks(returnPoll)
+        handler.postDelayed(returnPoll, POLL_MS)
+    }
+
+    private fun settingsReturned() {
+        if (!ScreenRules.shieldFirst(pkg)) return
+        val front = rootPackage() ?: return
+        if (front != pkg) {
+            if (!ScreenRules.watches(front)) away = true
+            return
+        }
+        if (!away) return
+        away = false
+        handler.removeCallbacks(returnPoll)
+        if (!locked || promptUp) return
+        raiseShield()
+        // It may be a different page by now. If its title can't be read, the
+        // old one stands, so a page that was blocked stays blocked.
+        val now = windows.firstOrNull { it.isActive }?.title?.toString().orEmpty()
+        if (now.isNotBlank() && now != title) {
+            title = now
+            className = ""
+        }
+        blocked = sensitive()
+        if (blocked) block() else startChecks()
     }
 
     /** Let taps through only after several clean reads: pages fill in late. */
@@ -116,11 +172,11 @@ class LockService : AccessibilityService() {
         if (!shieldUp) return
         val root = rootPackage()
         if (root != null && !ScreenRules.watches(root)) return lowerShield()
-        if (sensitive()) return showPrompt()
+        if (sensitive()) return block()
         if (readWindow().isNotBlank()) checksLeft-- else blankReads++
         when {
             checksLeft <= 0 -> lowerShield()
-            blankReads >= MAX_BLANK_READS -> showPrompt() // unreadable: don't let it through
+            blankReads >= MAX_BLANK_READS -> block() // unreadable: don't let it through
             else -> handler.postDelayed(check, CHECK_MS)
         }
     }
@@ -183,7 +239,8 @@ class LockService : AccessibilityService() {
             refreshPrompt()
             val params = LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
-                LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, 0, PixelFormat.TRANSLUCENT,
+                // Not focusable, so Back reaches and closes the page underneath.
+                LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT,
             )
             runCatching { windowManager.addView(prompt, params) }
                 .onSuccess { promptUp = true }
@@ -199,8 +256,11 @@ class LockService : AccessibilityService() {
     }
 
     private fun cancel() {
-        goHome() // leave() takes the prompt down once home has opened
-        handler.postDelayed({ hidePrompt(); recheck.run() }, 800)
+        goHome()
+        handler.postDelayed({
+            lastBackAt = 0
+            if (rootPackage() == pkg && sensitive()) block() else leave()
+        }, 600)
     }
 
     private fun refreshPrompt() {
@@ -228,13 +288,7 @@ class LockService : AccessibilityService() {
             addView(Button(context).apply { text = "Go back"; setOnClickListener { cancel() } })
             addView(request)
         }
-        return object : LinearLayout(this) {
-            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-                if (event.keyCode != KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(event)
-                if (event.action == KeyEvent.ACTION_UP) cancel()
-                return true
-            }
-        }.apply {
+        return LinearLayout(this).apply {
             gravity = Gravity.CENTER
             setBackgroundColor(Color.BLACK)
             setPadding(pad, pad, pad, pad)
@@ -277,6 +331,9 @@ class LockService : AccessibilityService() {
         private const val CHECK_MS = 80L
         private const val CHECKS = 3
         private const val MAX_BLANK_READS = 30
+        private const val MAX_BACKS = 4
+        private const val POLL_MS = 50L
+        private const val MAX_POLLS = 1200 // one minute
         private val GUARD_SERVICE =
             ComponentName("com.contentguard.app", "com.contentguard.app.service.ContentGuardService")
         var instance: LockService? = null
