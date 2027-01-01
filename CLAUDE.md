@@ -5,7 +5,6 @@ Self-imposed, hard-to-disable content blocking, on two platforms plus a shared c
 | Path | What it is |
 |---|---|
 | `app/` | Android app (Kotlin/Gradle, accessibility-service based). Build notes: `SETUP.md`. |
-| `guardlock/` | Separate Android companion app (own Gradle project, `com.contentguard.lock`) that covers the Settings pages which could switch ContentGuard off. See its `README.md`. |
 | `mac/` | macOS side: `ContentGuardAgent` (screen capture + NudeNet via CoreML), `ContentGuardDaemon` (tamper anchor, Santa/app-lock), installer, LaunchAgents/Daemons. Read `mac/README.md` (phased build log) and `mac/docs/`. |
 | `chrome-extension/` | MV3 extension force-installed by MDM: keyword blocking + NSFW image classification (ONNX Runtime Web, CPU/WASM). |
 | `worker/` | Cloudflare Worker + D1: the control panel (dashboard, Santa sync server, ratchet, extension update server). |

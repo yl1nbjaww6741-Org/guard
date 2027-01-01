@@ -1,7 +1,0 @@
-<resources>
-    <!-- Must not contain "ContentGuard": ContentGuard password-gates any
-         Settings page titled with its own name, which would block setup. -->
-    <string name="app_name">GuardLock</string>
-    <string name="service_description">Covers Settings pages that could switch off ContentGuard or GuardLock. It only reads Settings and uninstall screens, and sends nothing anywhere.</string>
-    <string name="admin_warning">GuardLock is locked. Request an unlock in the GuardLock app first.</string>
-</resources>

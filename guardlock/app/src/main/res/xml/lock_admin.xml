@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<device-admin xmlns:android="http://schemas.android.com/apk/res/android">
-    <uses-policies>
-        <!-- Used once: lock the screen when someone asks to deactivate. -->
-        <force-lock />
-    </uses-policies>
-</device-admin>
