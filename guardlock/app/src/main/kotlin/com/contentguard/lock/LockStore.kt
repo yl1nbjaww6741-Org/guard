@@ -11,8 +11,8 @@ class LockStore(context: Context) {
 
     fun arm() { prefs.edit().putBoolean("armed", true).commit() }
 
-    /** Only works while an unlock is open. */
-    fun disarm() { if (!locked) prefs.edit().clear().commit() }
+    /** Only works while an unlock is open (any time in the trial build). */
+    fun disarm() { if (BuildConfig.TRIAL || !locked) prefs.edit().clear().commit() }
 
     /** Current state, without writing: this runs on every Settings event. */
     fun timer() = UnlockTimer(

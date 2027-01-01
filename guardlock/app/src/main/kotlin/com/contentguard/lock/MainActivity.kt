@@ -43,6 +43,14 @@ class MainActivity : Activity() {
                     .putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, admin),
             )
         }
+        if (BuildConfig.TRIAL && (store.armed || service || isAdmin)) {
+            button("End trial (turns everything off)") {
+                store.disarm()
+                getSystemService(DevicePolicyManager::class.java).removeActiveAdmin(admin)
+                LockService.instance?.disableSelf()
+                box.postDelayed({ render() }, 500)
+            }
+        }
         if (!store.armed) return renderArm(service)
 
         store.saveProgress()
@@ -50,10 +58,10 @@ class MainActivity : Activity() {
         when (timer.phase) {
             UnlockTimer.Phase.LOCKED -> {
                 line("LOCKED")
-                button("Start 7-day unlock") { store.requestUnlock(); render() }
+                button("Start ${UnlockTimer.WAIT_LABEL} unlock") { store.requestUnlock(); render() }
             }
             UnlockTimer.Phase.WAITING -> {
-                line("LOCKED. Unlocks in ${timer.remaining()}, then stays open for 24 hours.")
+                line("LOCKED. Unlocks in ${timer.remaining()}, then stays open for ${UnlockTimer.OPEN_MS / 60_000} minutes.")
                 button("Cancel unlock") { store.relock(); render() }
             }
             UnlockTimer.Phase.OPEN -> {
@@ -65,7 +73,7 @@ class MainActivity : Activity() {
     }
 
     private fun renderArm(service: Boolean) {
-        line("3. Lock it. It starts at once, and undoing it takes 7 days.")
+        line("3. Lock it. It starts at once, and undoing it has a ${UnlockTimer.WAIT_LABEL} wait.")
         button("Lock") { if (service) { store.arm(); render() } else toast("Turn on accessibility first") }
     }
 

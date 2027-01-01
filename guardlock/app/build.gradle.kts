@@ -15,6 +15,18 @@ android {
         targetSdk = 35
         versionCode = 2
         versionName = "2.0"
+        buildConfigField("boolean", "TRIAL", "false")
+    }
+    buildFeatures { buildConfig = true }
+    buildTypes {
+        // Same blocking, but a 2-minute wait and an off switch that always
+        // works, to try it out before locking the real one. Installs
+        // alongside it as a separate app.
+        create("trial") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".trial"
+            buildConfigField("boolean", "TRIAL", "true")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

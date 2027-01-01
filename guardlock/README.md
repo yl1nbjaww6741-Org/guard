@@ -21,5 +21,8 @@ app's App info, battery or uninstall screens).
 Known limits: English screen text only; safe mode and adb aren't covered;
 not yet tested on a real ColorOS device.
 
+`:app:assembleTrial` builds a try-out version: same blocking, 2-minute wait, and
+an "End trial" button that always works.
+
 Build and test from the repo root: `./gradlew -p guardlock :app:testDebugUnitTest :app:assembleRelease`
 (release output is unsigned on purpose).

@@ -207,8 +207,8 @@ class LockService : AccessibilityService() {
         val timer = store.timer()
         val waiting = timer.phase == UnlockTimer.Phase.WAITING
         message.text = if (waiting) "Locked. Unlocks in ${timer.remaining()}."
-            else "Locked. An unlock takes 7 days."
-        request.text = if (waiting) "Cancel unlock" else "Start 7-day unlock"
+            else "Locked. Unlocking has a ${UnlockTimer.WAIT_LABEL} wait."
+        request.text = if (waiting) "Cancel unlock" else "Start ${UnlockTimer.WAIT_LABEL} unlock"
     }
 
     private fun buildPrompt(): View {

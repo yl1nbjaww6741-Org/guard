@@ -36,7 +36,8 @@ data class UnlockTimer(val phase: Phase = Phase.LOCKED, val ranMs: Long = 0, val
     }
 
     companion object {
-        const val WAIT_MS = 7 * 24 * 60 * 60_000L
-        const val OPEN_MS = 24 * 60 * 60_000L
+        val WAIT_MS = if (BuildConfig.TRIAL) 2 * 60_000L else 7 * 24 * 60 * 60_000L
+        val OPEN_MS = if (BuildConfig.TRIAL) 2 * 60_000L else 24 * 60 * 60_000L
+        val WAIT_LABEL = if (BuildConfig.TRIAL) "2-minute" else "7-day"
     }
 }
