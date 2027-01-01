@@ -11,7 +11,7 @@ class LockAdminReceiver : DeviceAdminReceiver() {
      * an overlay it can't be out-tapped. Lock the screen on the spot.
      */
     override fun onDisableRequested(context: Context, intent: Intent): CharSequence? {
-        if (!LockStore(context).armed || LockService.instance?.unlocked == true) return null
+        if (!LockStore(context).locked) return null
         LockService.instance?.goHome()
         runCatching { context.getSystemService(DevicePolicyManager::class.java).lockNow() }
         return context.getString(R.string.admin_warning)

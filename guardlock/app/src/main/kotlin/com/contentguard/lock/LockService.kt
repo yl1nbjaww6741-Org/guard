@@ -8,7 +8,6 @@ import android.graphics.PixelFormat
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.text.InputType
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -18,14 +17,13 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Button
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 
 /**
  * Block taps first, read second. As each Settings screen opens, an invisible
  * layer swallows taps until the screen has been read; then it is lifted, or
- * replaced by the password prompt. Everything runs synchronously on the main
+ * replaced by the locked screen. Everything runs synchronously on the main
  * thread, with no delay before the layer goes up.
  */
 class LockService : AccessibilityService() {
@@ -33,15 +31,11 @@ class LockService : AccessibilityService() {
     private val handler = Handler(Looper.getMainLooper())
     private val windowManager by lazy { getSystemService(WindowManager::class.java) }
 
-    /** Password entered; lasts until another app is opened. */
-    var unlocked = false
-        private set
-
     private var shield: View? = null
     private var shieldUp = false
     private var promptUp = false
-    private lateinit var input: EditText
-    private lateinit var error: TextView
+    private lateinit var message: TextView
+    private lateinit var request: Button
     private val prompt by lazy { buildPrompt() }
 
     private var pkg = ""
@@ -57,12 +51,21 @@ class LockService : AccessibilityService() {
     private val observer = object : ContentObserver(handler) {
         override fun onChange(selfChange: Boolean) = restoreServices()
     }
-    private val locked get() = store.armed && !unlocked
+    private val locked get() = store.locked
+    private val tick = object : Runnable {
+        override fun run() {
+            store.saveProgress()
+            if (promptUp) if (locked) refreshPrompt() else hidePrompt()
+            handler.postDelayed(this, 60_000)
+        }
+    }
 
     override fun onServiceConnected() {
         instance = this
         store = LockStore(this)
         addShield()
+        handler.removeCallbacks(tick)
+        handler.post(tick)
         prompt // built now so the first show is quick
         contentResolver.registerContentObserver(
             Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES), false, observer,
@@ -101,7 +104,6 @@ class LockService : AccessibilityService() {
     }
 
     private fun leave() {
-        unlocked = false
         lowerShield()
         hidePrompt()
         // A half-finished home swipe can fire this while Settings stays open.
@@ -178,15 +180,13 @@ class LockService : AccessibilityService() {
 
     private fun showPrompt() {
         if (!promptUp) {
-            input.setText("")
-            error.visibility = View.GONE
+            refreshPrompt()
             val params = LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
                 LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, 0, PixelFormat.TRANSLUCENT,
             )
-            params.softInputMode = LayoutParams.SOFT_INPUT_STATE_VISIBLE or LayoutParams.SOFT_INPUT_ADJUST_RESIZE
             runCatching { windowManager.addView(prompt, params) }
-                .onSuccess { promptUp = true; input.requestFocus() }
+                .onSuccess { promptUp = true }
                 .onFailure { goHome() }
         }
         lowerShield()
@@ -203,37 +203,30 @@ class LockService : AccessibilityService() {
         handler.postDelayed({ hidePrompt(); recheck.run() }, 800)
     }
 
-    private fun tryUnlock() {
-        if (store.verify(input.text.toString())) {
-            unlocked = true
-            hidePrompt()
-        } else {
-            error.visibility = View.VISIBLE
-            input.setText("")
-        }
+    private fun refreshPrompt() {
+        val timer = store.timer()
+        val waiting = timer.phase == UnlockTimer.Phase.WAITING
+        message.text = if (waiting) "Locked. Unlocks in ${timer.remaining()}."
+            else "Locked. An unlock takes 7 days."
+        request.text = if (waiting) "Cancel unlock" else "Start 7-day unlock"
     }
 
     private fun buildPrompt(): View {
         val pad = (24 * resources.displayMetrics.density).toInt()
-        input = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setTextColor(Color.BLACK)
-            setOnEditorActionListener { _, _, _ -> tryUnlock(); true }
+        message = TextView(this).apply { setTextColor(Color.BLACK); textSize = 16f }
+        request = Button(this).apply {
+            setOnClickListener {
+                if (store.timer().phase == UnlockTimer.Phase.WAITING) store.relock() else store.requestUnlock()
+                refreshPrompt()
+            }
         }
-        error = TextView(this).apply { text = "Incorrect password"; setTextColor(Color.RED) }
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.WHITE)
             setPadding(pad, pad, pad, pad)
-            addView(TextView(context).apply {
-                text = "GuardLock: enter password to continue"
-                setTextColor(Color.BLACK)
-                textSize = 16f
-            })
-            addView(input)
-            addView(error)
-            addView(Button(context).apply { text = "Unlock"; setOnClickListener { tryUnlock() } })
-            addView(Button(context).apply { text = "Cancel"; setOnClickListener { cancel() } })
+            addView(message)
+            addView(Button(context).apply { text = "Go back"; setOnClickListener { cancel() } })
+            addView(request)
         }
         return object : LinearLayout(this) {
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -268,7 +261,7 @@ class LockService : AccessibilityService() {
         p == packageName || runCatching { packageManager.getPackageInfo(p, 0) }.isSuccess
 
     override fun onDestroy() {
-        restoreServices() // switched off without the password: go straight back on
+        restoreServices() // switched off while locked: go straight back on
         contentResolver.unregisterContentObserver(observer)
         handler.removeCallbacksAndMessages(null)
         hidePrompt()

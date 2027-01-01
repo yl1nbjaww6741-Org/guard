@@ -15,9 +15,9 @@ object ScreenRules {
     // Only count next to a protected app's name: plain app lists name the
     // apps too, and those should stay usable.
     private val CONTROLS = listOf(
-        "stop", "uninstall", "deactivate", "clear data", "clear storage", "clear cache",
+        "force stop", "stop contentguard", "stop guardlock", "uninstall", "deactivate", "clear data", "clear storage", "clear cache",
         "use contentguard", "use guardlock", "turn off", "shortcut", "disable",
-        "battery usage", "background activity", "auto launch",
+        "background activity", "auto launch",
     )
 
     /** Taps are blocked the instant a new screen opens, until it has been read. */

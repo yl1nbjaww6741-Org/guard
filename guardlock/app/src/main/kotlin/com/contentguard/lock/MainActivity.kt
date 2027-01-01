@@ -7,9 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.provider.Settings
-import android.text.InputType
 import android.widget.Button
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -47,35 +45,32 @@ class MainActivity : Activity() {
         }
         if (!store.armed) return renderArm(service)
 
-        line("LOCKED")
-        val pw = password("Password")
-        button("Turn GuardLock off") {
-            if (!store.disarm(pw.text.toString())) toast("Wrong password")
-            render()
+        store.saveProgress()
+        val timer = store.timer()
+        when (timer.phase) {
+            UnlockTimer.Phase.LOCKED -> {
+                line("LOCKED")
+                button("Start 7-day unlock") { store.requestUnlock(); render() }
+            }
+            UnlockTimer.Phase.WAITING -> {
+                line("LOCKED. Unlocks in ${timer.remaining()}, then stays open for 24 hours.")
+                button("Cancel unlock") { store.relock(); render() }
+            }
+            UnlockTimer.Phase.OPEN -> {
+                line("UNLOCKED. Locks again in ${timer.remaining()}.")
+                button("Lock now") { store.relock(); render() }
+                button("Turn GuardLock off") { store.disarm(); render() }
+            }
         }
     }
 
     private fun renderArm(service: Boolean) {
-        line("3. Set a password. Locking starts at once. There is no way to reset a forgotten password.")
-        val a = password("New password")
-        val b = password("Repeat password")
-        button("Lock") {
-            when {
-                !service -> toast("Turn on accessibility first")
-                a.text.length < 8 -> toast("Use at least 8 characters")
-                a.text.toString() != b.text.toString() -> toast("Passwords don't match")
-                else -> { store.arm(a.text.toString()); render() }
-            }
-        }
+        line("3. Lock it. It starts at once, and undoing it takes 7 days.")
+        button("Lock") { if (service) { store.arm(); render() } else toast("Turn on accessibility first") }
     }
 
     private fun line(s: String) = box.addView(TextView(this).apply { text = s; textSize = 16f; setPadding(0, 12, 0, 12) })
     private fun button(s: String, go: () -> Unit) =
         box.addView(Button(this).apply { text = s; setOnClickListener { go() } })
-    private fun password(h: String) = EditText(this).apply {
-        hint = h
-        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        box.addView(this)
-    }
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 }

@@ -1,34 +1,31 @@
 package com.contentguard.lock
 
 import android.content.Context
-import android.util.Base64
-import java.security.MessageDigest
-import java.security.SecureRandom
-import javax.crypto.SecretKeyFactory
-import javax.crypto.spec.PBEKeySpec
+import android.os.SystemClock
 
 class LockStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("lock", Context.MODE_PRIVATE)
 
-    val armed get() = prefs.contains("hash")
+    val armed get() = prefs.getBoolean("armed", false)
+    val locked get() = armed && timer().phase != UnlockTimer.Phase.OPEN
 
-    /** Setting the password arms the lock. There is no way to replace it while armed. */
-    fun arm(password: String) {
-        check(!armed)
-        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        prefs.edit().putString("salt", enc(salt)).putString("hash", enc(hash(password, salt))).commit()
+    fun arm() { prefs.edit().putBoolean("armed", true).commit() }
+
+    /** Only works while an unlock is open. */
+    fun disarm() { if (!locked) prefs.edit().clear().commit() }
+
+    /** Current state, without writing: this runs on every Settings event. */
+    fun timer() = UnlockTimer(
+        UnlockTimer.Phase.valueOf(prefs.getString("phase", null) ?: "LOCKED"),
+        prefs.getLong("ran", 0), prefs.getLong("tick", 0),
+    ).tick(SystemClock.elapsedRealtime())
+
+    /** Saves progress, so a reboot only loses the time since the last call. */
+    fun saveProgress() { if (armed) save(timer()) }
+    fun requestUnlock() = save(timer().request(SystemClock.elapsedRealtime()))
+    fun relock() = save(UnlockTimer())
+
+    private fun save(t: UnlockTimer) {
+        prefs.edit().putString("phase", t.phase.name).putLong("ran", t.ranMs).putLong("tick", t.lastTick).commit()
     }
-
-    fun verify(password: String): Boolean {
-        val salt = Base64.decode(prefs.getString("salt", null) ?: return false, Base64.NO_WRAP)
-        val want = Base64.decode(prefs.getString("hash", null) ?: return false, Base64.NO_WRAP)
-        return MessageDigest.isEqual(want, hash(password, salt))
-    }
-
-    fun disarm(password: String) = verify(password) && prefs.edit().clear().commit()
-
-    private fun enc(b: ByteArray) = Base64.encodeToString(b, Base64.NO_WRAP)
-    private fun hash(pw: String, salt: ByteArray) =
-        SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-            .generateSecret(PBEKeySpec(pw.toCharArray(), salt, 120_000, 256)).encoded
 }
